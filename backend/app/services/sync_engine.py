@@ -698,6 +698,14 @@ async def _sync_internal_table(
                 total_rows += len(df)
                 if was_truncated:
                     truncated = True
+                    # The rows past the cap are dropped and the sync still reports
+                    # success, so this warning is the only trace of the loss in the logs.
+                    logger.warning(
+                        f"[{table_name}] sync stopped at max_sync_rows="
+                        f"{duckdb_config.max_sync_rows}: kept the first {total_rows} rows "
+                        "the query returned and dropped the rest. Narrow the query's "
+                        "WHERE clause or raise duckdb.max_sync_rows."
+                    )
                     break
 
         if not use_copy and not chunks:

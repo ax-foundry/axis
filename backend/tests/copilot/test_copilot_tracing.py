@@ -320,6 +320,8 @@ async def test_agent_db_span_name_and_db_system_attr() -> None:
 @pytest.mark.asyncio
 async def test_oai_agent_tool_span_name_and_tool_name_attr() -> None:
     """OAICopilotAgent tool spans must also use 'copilot.tool.call'."""
+    from agents.tool_context import ToolContext
+
     from app.copilot.oai_agent import OAIContext, summarize_data
     from app.copilot.thoughts import ThoughtStream
 
@@ -333,12 +335,18 @@ async def test_oai_agent_tool_span_name_and_tool_name_attr() -> None:
     oai_ctx_mock.get_cached = MagicMock(return_value=None)
     oai_ctx_mock.thought_stream = thought_stream
 
-    # ToolContext has many required fields — mock it to avoid construction complexity
-    tool_ctx = MagicMock()
-    tool_ctx.context = oai_ctx_mock
+    # A real ToolContext: the SDK reads its private per-call state, which a mock fills with
+    # truthy attributes, so the tool would fail before reaching its span.
+    arguments = '{"include_numeric_stats": false}'
+    tool_ctx = ToolContext(
+        context=oai_ctx_mock,
+        tool_name="summarize_data",
+        tool_call_id="call_1",
+        tool_arguments=arguments,
+    )
 
     with patch("app.copilot.hooks.get_copilot_tracer", return_value=capturing):
-        await summarize_data.on_invoke_tool(tool_ctx, '{"include_numeric_stats": false}')
+        await summarize_data.on_invoke_tool(tool_ctx, arguments)
 
     span_names = [n for n, _ in capturing.span_calls]
     assert "copilot.tool.summarize_data" in span_names
