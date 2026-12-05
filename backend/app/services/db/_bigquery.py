@@ -24,7 +24,7 @@ Leave sa_client_email / sa_private_key blank to use ADC.
 import asyncio
 import logging
 import threading
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any, TypeVar
@@ -70,7 +70,7 @@ _QUEUE_DEPTH = 2
 _STOP_POLL_S = 0.1
 
 
-async def _iter_in_thread(make_iter: Callable[[], Iterator[T]]) -> AsyncIterator[T]:
+async def _iter_in_thread(make_iter: Callable[[], Iterator[T]]) -> AsyncGenerator[T, None]:
     """Drive a blocking iterator on one worker thread, feeding a bounded queue.
 
     The thread does all the blocking work (query, page fetch, DataFrame build) so

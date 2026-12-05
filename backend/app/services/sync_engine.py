@@ -6,12 +6,12 @@ import logging
 import shutil
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pandas as pd
@@ -472,7 +472,10 @@ async def _chunked_read(
         def transform(df: pd.DataFrame) -> pd.DataFrame:
             return normalize_fn(df, columns)
 
-    async with aclosing(
+    # Backends implement chunked_read as async generators; aclosing ends the read
+    # (and any producer thread) as soon as this consumer leaves.
+    reads = cast(
+        "AsyncGenerator[tuple[pd.DataFrame, bool], None]",
         backend.chunked_read(
             params,
             query=query,
@@ -480,8 +483,9 @@ async def _chunked_read(
             max_rows=max_rows,
             statement_timeout_ms=statement_timeout_ms,
             transform=transform,
-        )
-    ) as frames:
+        ),
+    )
+    async with aclosing(reads) as frames:
         async for df, truncated in frames:
             yield df, truncated
         if truncated:
