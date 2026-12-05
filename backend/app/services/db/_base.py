@@ -23,7 +23,7 @@ required methods and override only the dialect helpers that differ.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -157,8 +157,13 @@ class DatabaseBackend(ABC):
         max_rows: int = 0,
         connect_timeout: int = 10,
         statement_timeout_ms: int = 60_000,
+        transform: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
     ) -> AsyncIterator[tuple[pd.DataFrame, bool]]:
-        """Stream query results as DataFrames in chunks."""
+        """Stream query results as DataFrames in chunks.
+
+        ``transform`` is applied to every chunk before it is yielded. A backend that
+        reads on a worker thread applies it there, off the event loop.
+        """
         yield  # type: ignore[misc]
 
     @abstractmethod

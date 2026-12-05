@@ -1,5 +1,5 @@
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -223,6 +223,7 @@ class PostgresBackend(DatabaseBackend):
         max_rows: int = 0,
         connect_timeout: int = DEFAULT_CONNECT_TIMEOUT,
         statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+        transform: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
     ) -> AsyncIterator[tuple[pd.DataFrame, bool]]:
         url = self.build_url_from_params(params)
         ssl_mode = self._ssl_from_params(params)
@@ -250,9 +251,9 @@ class PostgresBackend(DatabaseBackend):
                     if max_rows > 0 and total_rows > max_rows:
                         excess = total_rows - max_rows
                         df = df.iloc[: len(df) - excess]
-                        yield df, True
+                        yield (transform(df) if transform else df), True
                         return
-                    yield df, False
+                    yield (transform(df) if transform else df), False
         finally:
             await conn.close()
 
