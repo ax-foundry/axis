@@ -244,3 +244,65 @@ async def test_sync_engine_passes_normalize_to_the_backend_as_transform(monkeypa
     ]
     assert [list(df.columns) for df, _ in frames] == [["norm"], ["norm"]]
     assert [t for _, t in frames] == [False, True]
+
+
+async def test_sync_engine_chunked_read_yields_nothing_when_the_backend_has_no_frames(
+    monkeypatch,
+) -> None:
+    import app.services.db as db_backends
+    from app.services.sync_engine import _chunked_read
+
+    class EmptyBackend:
+        async def chunked_read(self, params, **_: Any):
+            return
+            yield  # an async generator that yields no frames
+
+    monkeypatch.setattr(db_backends, "get_backend", lambda _t: EmptyBackend())
+
+    frames = [
+        x
+        async for x in _chunked_read(
+            params={},
+            query="SELECT 1",
+            chunk_size=2,
+            normalize_fn=None,
+            custom_columns=None,
+            max_rows=0,
+        )
+    ]
+    assert frames == []
+
+
+async def test_sync_engine_chunked_read_stops_at_a_truncated_chunk(monkeypatch) -> None:
+    import app.services.db as db_backends
+    from app.services.sync_engine import _chunked_read
+
+    events: list[str] = []
+
+    class TruncatingBackend:
+        async def chunked_read(self, params, **_: Any):
+            try:
+                events.append("pulled-1")
+                yield pd.DataFrame({"a": [1]}), False
+                events.append("pulled-2")
+                yield pd.DataFrame({"a": [2]}), True
+                events.append("pulled-3")
+                yield pd.DataFrame({"a": [3]}), False
+            finally:
+                events.append("backend-closed")
+
+    monkeypatch.setattr(db_backends, "get_backend", lambda _t: TruncatingBackend())
+
+    frames = [
+        x
+        async for x in _chunked_read(
+            params={},
+            query="SELECT 1",
+            chunk_size=1,
+            normalize_fn=None,
+            custom_columns=None,
+            max_rows=2,
+        )
+    ]
+    assert [t for _, t in frames] == [False, True]
+    assert events == ["pulled-1", "pulled-2", "backend-closed"]

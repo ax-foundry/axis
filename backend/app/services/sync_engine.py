@@ -488,8 +488,8 @@ async def _chunked_read(
     async with aclosing(reads) as frames:
         async for df, truncated in frames:
             yield df, truncated
-        if truncated:
-            return
+            if truncated:
+                return
 
 
 # ------------------------------------------------------------------
