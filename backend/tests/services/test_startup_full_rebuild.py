@@ -17,7 +17,7 @@ import pytest
 from app.config.db.duckdb import duckdb_config
 from app.services import sync_engine
 from app.services.duckdb_store import DuckDBStore
-from app.services.sync_engine import SyncResult, periodic_sync_loop
+from app.services.sync_engine import SyncResult, _sync_split, _try_sync_lock, periodic_sync_loop
 
 _HS = "human_signals_data"
 _MON = "monitoring_data"
@@ -217,3 +217,49 @@ async def test_lifespan_returns_before_due_rebuild_starts(store: DuckDBStore) ->
             for _ in range(20):
                 await asyncio.sleep(0)
             assert recorder.calls == [(_HS, True)]
+
+
+async def test_real_cold_start_sync_writes_kv_so_scheduler_skips_it(
+    store: DuckDBStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A real non-forced sync on an empty store takes the non-incremental branch
+    # and records the rebuild time itself; the scheduler must then see it as fresh.
+    async def fake_sync_internal_table(
+        config: Any, table_name: str, store: DuckDBStore, **_: Any
+    ) -> SyncResult:
+        store._conn.execute(f"CREATE TABLE {table_name} AS SELECT 1 AS dataset_id")
+        return SyncResult(table_name, 1, 0.0, "success")
+
+    monkeypatch.setattr(sync_engine, "_sync_internal_table", fake_sync_internal_table)
+    split_cfg = SimpleNamespace(
+        dataset_query="SELECT 1",
+        results_query="SELECT 1",
+        incremental_column=None,
+        dataset_primary_key=None,
+        results_primary_key=None,
+        incremental_lag_minutes=0,
+    )
+    assert store.get_kv(f"_last_full_rebuild_{_HS}") is None
+
+    result = await _sync_split(split_cfg, _HS, store, force_full=False)
+
+    assert result.status == "success", result.error
+    assert store.get_kv(f"_last_full_rebuild_{_HS}") is not None
+
+    recorder = _Recorder(store)
+    with _patch_configs(_cfg(0, 0), _cfg(1440, 24), _cfg(0, 0), _cfg(0, 0)):
+        await _run_loop_briefly(store, recorder)
+    assert recorder.calls == []
+
+
+async def test_start_rebuild_skipped_while_sync_lock_is_held(store: DuckDBStore) -> None:
+    store.set_kv(f"_last_full_rebuild_{_HS}", _ago(30))
+    recorder = _Recorder(store)
+    with _patch_configs(_cfg(0, 0), _cfg(1440, 24), _cfg(0, 0), _cfg(0, 0)):
+        with _try_sync_lock(store) as held:
+            assert held
+            await _run_loop_briefly(store, recorder)
+        assert recorder.calls == []
+
+        await _run_loop_briefly(store, recorder)
+    assert recorder.calls == [(_HS, True)]

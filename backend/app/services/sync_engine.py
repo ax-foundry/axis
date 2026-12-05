@@ -6,8 +6,8 @@ import logging
 import shutil
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import aclosing
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1425,6 +1425,31 @@ async def sync_single(
 # ------------------------------------------------------------------
 
 
+@contextmanager
+def _try_sync_lock(store: DuckDBStore) -> Iterator[bool]:
+    """Take the store's sync file lock without blocking; yields whether it was acquired.
+
+    Uses fcntl.flock (LOCK_EX | LOCK_NB) on ``{db_path}.lock``. The lock is
+    released when the fd closes, including on process crash.
+    """
+    lock_path = f"{store.db_path}.lock"
+    Path(lock_path).touch(exist_ok=True)
+
+    fd = Path(lock_path).open("w")  # noqa: SIM115
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fd.close()
+        yield False
+        return
+
+    try:
+        yield True
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        fd.close()
+
+
 async def sync_with_lock(
     store: DuckDBStore | None = None,
     reason: str = "manual",
@@ -1438,22 +1463,11 @@ async def sync_with_lock(
     if store is None:
         store = get_store()
 
-    lock_path = f"{store.db_path}.lock"
-    Path(lock_path).touch(exist_ok=True)
-
-    fd = Path(lock_path).open("w")  # noqa: SIM115
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        fd.close()
-        logger.info("Another worker holds sync lock, skipping")
-        return []
-
-    try:
+    with _try_sync_lock(store) as acquired:
+        if not acquired:
+            logger.info("Another worker holds sync lock, skipping")
+            return []
         return await sync_all_for_reason(reason=reason, store=store, force_full=force_full)
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        fd.close()
 
 
 # ------------------------------------------------------------------
@@ -1543,7 +1557,14 @@ async def periodic_sync_loop(store: DuckDBStore) -> None:
     last_run: dict[str, float] = {table: time.time() for _, table, _, _ in scheduled}
 
     try:
-        rebuilt = await _run_due_full_rebuilds_at_start(scheduled, store)
+        # Same lock as the manual sync route: a start rebuild overlapping a
+        # manual full sync would hold two staging copies at once.
+        with _try_sync_lock(store) as acquired:
+            if acquired:
+                rebuilt = await _run_due_full_rebuilds_at_start(scheduled, store)
+            else:
+                logger.info("Sync lock held elsewhere — skipping start full rebuilds")
+                rebuilt = []
         if rebuilt:
             for table in rebuilt:
                 last_run[table] = time.time()
