@@ -439,7 +439,7 @@ def _compute_csv_rename_map(
 
 
 # ------------------------------------------------------------------
-# Chunked Postgres reads (async — stays on the event loop)
+# Chunked reads (async — the backend keeps blocking work off the event loop)
 # ------------------------------------------------------------------
 
 
@@ -464,15 +464,21 @@ async def _chunked_read(
 
     backend = get_backend(db_type)
 
+    transform: Callable[[pd.DataFrame], pd.DataFrame] | None = None
+    if normalize_fn is not None:
+        columns = custom_columns or {}
+
+        def transform(df: pd.DataFrame) -> pd.DataFrame:
+            return normalize_fn(df, columns)
+
     async for df, truncated in backend.chunked_read(
         params,
         query=query,
         chunk_size=chunk_size,
         max_rows=max_rows,
         statement_timeout_ms=statement_timeout_ms,
+        transform=transform,
     ):
-        if normalize_fn:
-            df = normalize_fn(df, custom_columns or {})
         yield df, truncated
         if truncated:
             return
@@ -714,7 +720,7 @@ async def _sync_internal_table(
         # Concat chunks outside the lock (CPU-bound, no DuckDB access needed)
         full_df: pd.DataFrame | None = None
         if not use_copy and chunks:
-            full_df = pd.concat(chunks, ignore_index=True)
+            full_df = await anyio.to_thread.run_sync(lambda: pd.concat(chunks, ignore_index=True))
 
         # --- Phase 2: Write to DuckDB (lock held only for writes) ---
         async with store._write_lock:
@@ -791,9 +797,12 @@ async def _sync_internal_table(
                     )
                     await anyio.to_thread.run_sync(lambda: store._swap_staging(table_name))
 
-        rows = 0
-        if store._has_internal_table(table_name):
-            rows = store.query_value(f"SELECT COUNT(*) FROM {table_name}") or 0
+        def _count_rows() -> int:
+            if not store._has_internal_table(table_name):
+                return 0
+            return store.query_value(f"SELECT COUNT(*) FROM {table_name}") or 0
+
+        rows = await anyio.to_thread.run_sync(_count_rows)
 
         return SyncResult(table_name, rows, time.time() - start, "success", truncated=truncated)
 

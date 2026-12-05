@@ -23,10 +23,11 @@ Leave sa_client_email / sa_private_key blank to use ADC.
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+import threading
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import pandas as pd
 
@@ -48,7 +49,7 @@ def _require_bq() -> Any:
         return bigquery
     except ImportError:
         raise DatabaseBackendError(
-            "BigQuery support not installed. " "Install with: pip install 'axis[bigquery]'"
+            "BigQuery support not installed. Install with: pip install 'axis[bigquery]'"
         )
 
 
@@ -60,6 +61,62 @@ def _bq_params_to_args(items: list[Any]) -> list[Any]:
 # ---------------------------------------------------------------------------
 # BigQueryConnection — wraps a single query execution
 # ---------------------------------------------------------------------------
+
+
+T = TypeVar("T")
+
+
+_QUEUE_DEPTH = 2
+_STOP_POLL_S = 0.1
+
+
+async def _iter_in_thread(make_iter: Callable[[], Iterator[T]]) -> AsyncIterator[T]:
+    """Drive a blocking iterator on one worker thread, feeding a bounded queue.
+
+    The thread does all the blocking work (query, page fetch, DataFrame build) so
+    the event loop only awaits finished items. At most ``_QUEUE_DEPTH`` items are
+    buffered ahead of the consumer. An exception in the iterator re-raises in the
+    consumer; if the consumer exits early (break, error or cancel) the thread is
+    told to stop and ends after the item it is working on.
+    """
+    loop = asyncio.get_running_loop()
+    inbox: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+    slots = threading.Semaphore(_QUEUE_DEPTH)
+    stop = threading.Event()
+
+    def _post(kind: str, value: Any = None) -> None:
+        try:
+            loop.call_soon_threadsafe(inbox.put_nowait, (kind, value))
+        except RuntimeError:  # loop already closed
+            stop.set()
+
+    def _run() -> None:
+        try:
+            for item in make_iter():
+                while not slots.acquire(timeout=_STOP_POLL_S):
+                    if stop.is_set():
+                        return
+                if stop.is_set():
+                    return
+                _post("item", item)
+            _post("done")
+        except BaseException as exc:  # relayed to the consumer
+            _post("error", exc)
+
+    thread = threading.Thread(target=_run, name="bigquery-chunked-read", daemon=True)
+    thread.start()
+    try:
+        while True:
+            kind, value = await inbox.get()
+            if kind == "item":
+                slots.release()
+                yield value
+            elif kind == "error":
+                raise value
+            else:
+                return
+    finally:
+        stop.set()
 
 
 class BigQueryConnection(AsyncConnection):
@@ -161,7 +218,9 @@ class BigQueryBackend(DatabaseBackend):
                     "location": getattr(source, "location", None),
                     "sa_client_email": getattr(source, "sa_client_email", None),
                     "sa_private_key": (
-                        _pk.get_secret_value() if _pk is not None and hasattr(_pk, "get_secret_value") else _pk
+                        _pk.get_secret_value()
+                        if _pk is not None and hasattr(_pk, "get_secret_value")
+                        else _pk
                     ),
                 }
 
@@ -227,6 +286,7 @@ class BigQueryBackend(DatabaseBackend):
         max_rows: int = 0,
         connect_timeout: int = 10,
         statement_timeout_ms: int = 60_000,
+        transform: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
     ) -> AsyncIterator[tuple[pd.DataFrame, bool]]:
         _require_bq()
         from google.cloud import bigquery  # type: ignore[import-untyped]
@@ -235,36 +295,37 @@ class BigQueryBackend(DatabaseBackend):
         location = params.get("location") or None
         timeout_s = statement_timeout_ms / 1000 if statement_timeout_ms else None
 
-        def _run() -> Any:
+        def _produce_frames() -> Iterator[tuple[pd.DataFrame, bool]]:
             job_config = bigquery.QueryJobConfig(use_query_cache=True)
             project_id = params.get("project_id")
             dataset = params.get("dataset")
             if project_id and dataset:
                 job_config.default_dataset = bigquery.DatasetReference(project_id, dataset)
-            return client.query(query, job_config=job_config, location=location).result(
+            result = client.query(query, job_config=job_config, location=location).result(
                 timeout=timeout_s, page_size=chunk_size
             )
 
-        result = await asyncio.to_thread(_run)
+            total_rows = 0
+            for page in result.pages:
+                page_rows = list(page)
+                if not page_rows:
+                    continue
 
-        total_rows = 0
-        for page in result.pages:
-            page_rows = list(page)
-            if not page_rows:
-                continue
+                # Truncate BEFORE DataFrame conversion to honour max_rows
+                truncated = max_rows > 0 and total_rows + len(page_rows) > max_rows
+                if truncated:
+                    page_rows = page_rows[: max_rows - total_rows]
 
-            # Truncate BEFORE DataFrame conversion to honour max_rows
-            if max_rows > 0 and total_rows + len(page_rows) > max_rows:
-                keep = max_rows - total_rows
-                page_rows = page_rows[:keep]
                 df = pd.DataFrame([dict(r) for r in page_rows])
                 total_rows += len(df)
-                yield df, True
-                return
+                if transform is not None:
+                    df = transform(df)
+                yield df, truncated
+                if truncated:
+                    return
 
-            df = pd.DataFrame([dict(r) for r in page_rows])
-            total_rows += len(df)
-            yield df, False
+        async for item in _iter_in_thread(_produce_frames):
+            yield item
 
     async def close_all_pools(self) -> None:
         pass  # BigQuery client lifecycle is managed by _gcp_auth cache
