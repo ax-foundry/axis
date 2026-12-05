@@ -187,3 +187,60 @@ async def test_producer_exception_reaches_the_consumer(monkeypatch, tracker) -> 
         async for item in backend.chunked_read({}, "SELECT 1", chunk_size=1):
             got.append(item)
     assert len(got) == 1
+
+
+async def test_consumer_exit_closes_the_producer_stream_immediately(monkeypatch, tracker) -> None:
+    from app.services.db import _bigquery
+
+    events: list[str] = []
+    real = _bigquery._iter_in_thread
+
+    async def spy(make_iter):
+        try:
+            async for item in real(make_iter):
+                yield item
+        finally:
+            events.append("producer-stream-closed")
+
+    monkeypatch.setattr(_bigquery, "_iter_in_thread", spy)
+    backend = _backend(monkeypatch, _pages(50, 1), tracker, delay=0.001)
+
+    gen = backend.chunked_read({}, "SELECT 1", chunk_size=1)
+    await gen.__anext__()
+    await gen.aclose()
+    events.append("after-aclose")
+
+    assert events == ["producer-stream-closed", "after-aclose"]
+
+
+async def test_sync_engine_passes_normalize_to_the_backend_as_transform(monkeypatch) -> None:
+    import app.services.db as db_backends
+    from app.services.sync_engine import _chunked_read
+
+    seen: dict[str, Any] = {}
+
+    class FakeBackend:
+        async def chunked_read(self, params, *, transform=None, **_: Any):
+            seen["transform"] = transform
+            assert transform is not None
+            yield transform(pd.DataFrame({"Raw": [1, 2]})), False
+            yield transform(pd.DataFrame({"Raw": [3]})), True
+
+    monkeypatch.setattr(db_backends, "get_backend", lambda _t: FakeBackend())
+
+    def normalize(df: pd.DataFrame, custom: dict[str, str]) -> pd.DataFrame:
+        return df.rename(columns=custom)
+
+    frames = [
+        x
+        async for x in _chunked_read(
+            params={},
+            query="SELECT 1",
+            chunk_size=2,
+            normalize_fn=normalize,
+            custom_columns={"Raw": "norm"},
+            max_rows=0,
+        )
+    ]
+    assert [list(df.columns) for df, _ in frames] == [["norm"], ["norm"]]
+    assert [t for _, t in frames] == [False, True]

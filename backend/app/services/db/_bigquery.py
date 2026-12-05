@@ -25,7 +25,7 @@ import asyncio
 import logging
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -291,11 +291,11 @@ class BigQueryBackend(DatabaseBackend):
         _require_bq()
         from google.cloud import bigquery  # type: ignore[import-untyped]
 
-        client = self._get_client(params)
         location = params.get("location") or None
         timeout_s = statement_timeout_ms / 1000 if statement_timeout_ms else None
 
         def _produce_frames() -> Iterator[tuple[pd.DataFrame, bool]]:
+            client = self._get_client(params)
             job_config = bigquery.QueryJobConfig(use_query_cache=True)
             project_id = params.get("project_id")
             dataset = params.get("dataset")
@@ -324,8 +324,11 @@ class BigQueryBackend(DatabaseBackend):
                 if truncated:
                     return
 
-        async for item in _iter_in_thread(_produce_frames):
-            yield item
+        # aclosing stops the producer the moment the consumer leaves, not when the
+        # abandoned generator is later garbage collected.
+        async with aclosing(_iter_in_thread(_produce_frames)) as frames:
+            async for item in frames:
+                yield item
 
     async def close_all_pools(self) -> None:
         pass  # BigQuery client lifecycle is managed by _gcp_auth cache
