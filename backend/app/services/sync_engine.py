@@ -6,8 +6,8 @@ import logging
 import shutil
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import aclosing
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1425,6 +1425,31 @@ async def sync_single(
 # ------------------------------------------------------------------
 
 
+@contextmanager
+def _try_sync_lock(store: DuckDBStore) -> Iterator[bool]:
+    """Take the store's sync file lock without blocking; yields whether it was acquired.
+
+    Uses fcntl.flock (LOCK_EX | LOCK_NB) on ``{db_path}.lock``. The lock is
+    released when the fd closes, including on process crash.
+    """
+    lock_path = f"{store.db_path}.lock"
+    Path(lock_path).touch(exist_ok=True)
+
+    fd = Path(lock_path).open("w")  # noqa: SIM115
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fd.close()
+        yield False
+        return
+
+    try:
+        yield True
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        fd.close()
+
+
 async def sync_with_lock(
     store: DuckDBStore | None = None,
     reason: str = "manual",
@@ -1438,27 +1463,58 @@ async def sync_with_lock(
     if store is None:
         store = get_store()
 
-    lock_path = f"{store.db_path}.lock"
-    Path(lock_path).touch(exist_ok=True)
-
-    fd = Path(lock_path).open("w")  # noqa: SIM115
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        fd.close()
-        logger.info("Another worker holds sync lock, skipping")
-        return []
-
-    try:
+    with _try_sync_lock(store) as acquired:
+        if not acquired:
+            logger.info("Another worker holds sync lock, skipping")
+            return []
         return await sync_all_for_reason(reason=reason, store=store, force_full=force_full)
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        fd.close()
 
 
 # ------------------------------------------------------------------
 # Periodic incremental sync scheduler
 # ------------------------------------------------------------------
+
+
+async def _run_due_full_rebuilds_at_start(
+    scheduled: list[tuple[Any, str, str, int]],
+    store: DuckDBStore,
+) -> list[str]:
+    """Run the full-rebuild backstop for tables already overdue at scheduler start.
+
+    The periodic tick only reaches the backstop after a full refresh interval of
+    process uptime, which a table refreshing daily never sees when the service
+    restarts more often than that. The last-rebuild time is a KV in the DuckDB
+    file, so it travels with the snapshot and survives a restore.
+
+    Tables are rebuilt strictly one at a time: a full staging-and-swap rebuild
+    holds a second copy of the table, so overlapping them multiplies peak memory.
+    A table the startup sync just rebuilt FULL has a fresh KV and is not due. A
+    table with no KV (first start, or a snapshot that predates the key) counts as
+    due, matching `_full_rebuild_due`. Returns the tables that were rebuilt.
+    """
+    rebuilt: list[str] = []
+    for config, table, dataset_name, _interval in scheduled:
+        rebuild_hours = int(getattr(config, "full_rebuild_interval_hours", 0) or 0)
+        if not _full_rebuild_due(
+            store.get_kv(f"_last_full_rebuild_{table}"),
+            rebuild_hours,
+            datetime.now(tz=UTC),
+        ):
+            continue
+        logger.info(
+            f"[{table}] Full rebuild overdue at scheduler start "
+            f"(interval {rebuild_hours}h) — running one full sync"
+        )
+        try:
+            result = await sync_dataset(config, table, store, force_full=True)
+        except Exception:
+            logger.exception(f"Startup full rebuild failed for {dataset_name}")
+            continue
+        if result.status == "error":
+            logger.error(f"Startup full rebuild error for {dataset_name}: {result.error}")
+        elif result.status == "success":
+            rebuilt.append(table)
+    return rebuilt
 
 
 async def periodic_sync_loop(store: DuckDBStore) -> None:
@@ -1501,6 +1557,20 @@ async def periodic_sync_loop(store: DuckDBStore) -> None:
     last_run: dict[str, float] = {table: time.time() for _, table, _, _ in scheduled}
 
     try:
+        # Same lock as the manual sync route: a start rebuild overlapping a
+        # manual full sync would hold two staging copies at once.
+        with _try_sync_lock(store) as acquired:
+            if acquired:
+                rebuilt = await _run_due_full_rebuilds_at_start(scheduled, store)
+            else:
+                logger.info("Sync lock held elsewhere — skipping start full rebuilds")
+                rebuilt = []
+        if rebuilt:
+            for table in rebuilt:
+                last_run[table] = time.time()
+            from app.services.snapshot import snapshot_and_upload
+
+            await snapshot_and_upload(store)
         while True:
             now = time.time()
             min_wait = float("inf")
