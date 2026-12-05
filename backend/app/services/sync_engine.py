@@ -1461,6 +1461,48 @@ async def sync_with_lock(
 # ------------------------------------------------------------------
 
 
+async def _run_due_full_rebuilds_at_start(
+    scheduled: list[tuple[Any, str, str, int]],
+    store: DuckDBStore,
+) -> list[str]:
+    """Run the full-rebuild backstop for tables already overdue at scheduler start.
+
+    The periodic tick only reaches the backstop after a full refresh interval of
+    process uptime, which a table refreshing daily never sees when the service
+    restarts more often than that. The last-rebuild time is a KV in the DuckDB
+    file, so it travels with the snapshot and survives a restore.
+
+    Tables are rebuilt strictly one at a time: a full staging-and-swap rebuild
+    holds a second copy of the table, so overlapping them multiplies peak memory.
+    A table the startup sync just rebuilt FULL has a fresh KV and is not due. A
+    table with no KV (first start, or a snapshot that predates the key) counts as
+    due, matching `_full_rebuild_due`. Returns the tables that were rebuilt.
+    """
+    rebuilt: list[str] = []
+    for config, table, dataset_name, _interval in scheduled:
+        rebuild_hours = int(getattr(config, "full_rebuild_interval_hours", 0) or 0)
+        if not _full_rebuild_due(
+            store.get_kv(f"_last_full_rebuild_{table}"),
+            rebuild_hours,
+            datetime.now(tz=UTC),
+        ):
+            continue
+        logger.info(
+            f"[{table}] Full rebuild overdue at scheduler start "
+            f"(interval {rebuild_hours}h) — running one full sync"
+        )
+        try:
+            result = await sync_dataset(config, table, store, force_full=True)
+        except Exception:
+            logger.exception(f"Startup full rebuild failed for {dataset_name}")
+            continue
+        if result.status == "error":
+            logger.error(f"Startup full rebuild error for {dataset_name}: {result.error}")
+        elif result.status == "success":
+            rebuilt.append(table)
+    return rebuilt
+
+
 async def periodic_sync_loop(store: DuckDBStore) -> None:
     """Periodically sync datasets that have refresh_interval_minutes > 0.
 
@@ -1501,6 +1543,13 @@ async def periodic_sync_loop(store: DuckDBStore) -> None:
     last_run: dict[str, float] = {table: time.time() for _, table, _, _ in scheduled}
 
     try:
+        rebuilt = await _run_due_full_rebuilds_at_start(scheduled, store)
+        if rebuilt:
+            for table in rebuilt:
+                last_run[table] = time.time()
+            from app.services.snapshot import snapshot_and_upload
+
+            await snapshot_and_upload(store)
         while True:
             now = time.time()
             min_wait = float("inf")
