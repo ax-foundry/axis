@@ -6,10 +6,13 @@
  * The API_GATEWAY_KEY is injected server-side; any client-supplied x-api-key
  * is stripped to prevent spoofing. The authenticated user identity is injected
  * via x-axis-user-id (sourced from the NextAuth token — never from the client).
+ * Requests without a session are refused here, independent of the middleware
+ * matcher, except the public reads listed in auth-policy.
  */
 import { type NextRequest, NextResponse } from 'next/server';
 import { getToken } from 'next-auth/jwt';
 
+import { isAuthDisabled, isPublicApiRequest } from '@/lib/auth-policy';
 import { X_AXIS_USER_ID } from '@/lib/constants';
 
 const BACKEND_URL =
@@ -25,6 +28,10 @@ async function proxy(request: NextRequest): Promise<NextResponse> {
 
   // Resolve authenticated user identity from the NextAuth token (server-side only).
   const token = await getToken({ req: request, secret: process.env.NEXTAUTH_SECRET });
+  if (!token && !isAuthDisabled() && !isPublicApiRequest(request.method, pathname)) {
+    return NextResponse.json({ detail: 'Authentication required' }, { status: 401 });
+  }
+
   let userId: string | null = null;
   if (token) {
     if (token.email) {

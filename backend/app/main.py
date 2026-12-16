@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import secrets
 import sys
 import typing
@@ -53,6 +54,13 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         expected_key = settings.API_GATEWAY_KEY
+        if not expected_key and os.environ.get("K_SERVICE"):
+            # Deployed on Cloud Run without a gateway key: refuse rather than serve
+            # /api/* to anyone who can reach the service.
+            logger.error(
+                "[api-key] API_GATEWAY_KEY is not set on a deployed service; refusing /api/*"
+            )
+            return JSONResponse({"detail": "API gateway key not configured"}, status_code=503)
         if expected_key:
             provided_key = request.headers.get("x-api-key", "")
             if not secrets.compare_digest(provided_key, expected_key):
