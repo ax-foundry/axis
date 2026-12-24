@@ -367,8 +367,8 @@ wheels = [
 
 [[package]]
 name = "axion"
-version = "0.2.3.dev58"
-source = { git = "https://github.com/ax-foundry/axion.git?rev=5d713d2b#5d713d2b517f22d8d6550955f92ad3d41fcc47a2" }
+version = "0.2.3.dev60"
+source = { git = "https://github.com/ax-foundry/axion.git?rev=c14f9ae8#c14f9ae884b53c888690ce90cbe01c6a99e4ded6" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "cachetools" },
@@ -460,7 +460,7 @@ graph = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=0.49.0" },
-    { name = "axion", extras = ["langfuse"], git = "https://github.com/ax-foundry/axion.git?rev=5d713d2b" },
+    { name = "axion", extras = ["langfuse"], git = "https://github.com/ax-foundry/axion.git?rev=c14f9ae8" },
     { name = "duckdb", specifier = ">=1.5.0,<2" },
     { name = "falkordb", marker = "extra == 'graph'", specifier = ">=1.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
