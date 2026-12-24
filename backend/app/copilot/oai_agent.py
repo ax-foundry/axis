@@ -31,7 +31,7 @@ from app.copilot.agent import (
 from app.copilot.context import BaseCopilotContext, _safe_json
 from app.copilot.guardrails import check_sql_safety
 from app.copilot.hooks import tool_span
-from app.copilot.llm.provider import LLMProvider
+from app.copilot.llm.provider import LLMProvider, llm_extra_headers
 from app.copilot.request_classifier import PreparedRequest
 from app.copilot.request_router import run_copilot_request
 from app.copilot.thoughts import ThoughtStream
@@ -1426,6 +1426,9 @@ class OAICopilotAgent:
             client_kwargs: dict[str, Any] = {"api_key": api_key}
             if settings.openai_api_base:
                 client_kwargs["base_url"] = settings.openai_api_base
+            extra_headers = llm_extra_headers()
+            if extra_headers:
+                client_kwargs["default_headers"] = extra_headers
             set_default_openai_client(AsyncOpenAI(**client_kwargs), use_for_tracing=False)
 
         model_name = self.llm_provider.model

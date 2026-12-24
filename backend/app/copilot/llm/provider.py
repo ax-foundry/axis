@@ -23,6 +23,19 @@ class DEFAULT_MODELS(StrEnum):
     ANTHROPIC = "claude-sonnet-4-6"
 
 
+def llm_extra_headers() -> dict[str, str]:
+    """Extra HTTP headers for the copilot's OpenAI-compatible clients.
+
+    Reads the same ``LLM_EXTRA_HEADERS`` setting Axion applies to its own model
+    calls, so a proxy or gateway that reads request headers sees them on every
+    call. Raises ``ValueError`` on a malformed value, as Axion does.
+    """
+    from axion._core.environment import settings as axion_settings
+    from axion.llm_registry import parse_header_lines
+
+    return parse_header_lines(axion_settings.llm_extra_headers)
+
+
 class LLMProvider:
     """Credential-aware pydantic-ai model factory.
 
@@ -70,13 +83,24 @@ class LLMProvider:
             if not api_key:
                 raise ValueError("OpenAI API key not configured")
 
-            self._model = OpenAIModel(
-                self.model,
-                provider=OpenAIProvider(
+            extra_headers = llm_extra_headers()
+            if extra_headers:
+                from openai import AsyncOpenAI
+
+                provider = OpenAIProvider(
+                    openai_client=AsyncOpenAI(
+                        api_key=api_key,
+                        base_url=settings.openai_api_base or None,
+                        default_headers=extra_headers,
+                    )
+                )
+            else:
+                provider = OpenAIProvider(
                     api_key=api_key,
                     base_url=settings.openai_api_base or None,
-                ),
-            )
+                )
+
+            self._model = OpenAIModel(self.model, provider=provider)
 
         elif self.provider == LLMProviderType.ANTHROPIC:
             from pydantic_ai.models.anthropic import AnthropicModel
